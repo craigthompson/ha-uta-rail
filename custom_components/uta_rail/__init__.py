@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from http import HTTPStatus
 import logging
+from pathlib import Path
 import time
 
 import aiohttp
@@ -17,6 +18,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from . import gtfs
+from .schedule import Schedules
 
 DOMAIN = "uta_rail"
 ATTRIBUTION = "Route and departure data provided by permission of UTA"
@@ -28,6 +30,7 @@ _VEHICLES_URL = "https://apps.rideuta.com/tms/gtfs/Vehicle"
 _TRIP_UPDATES_URL = "https://apps.rideuta.com/tms/gtfs/TripUpdate"
 _POLL_INTERVAL = timedelta(seconds=30)
 _SCHEDULE_MAX_AGE = 24 * 3600
+_SCHEDULE_RETRY = 3600
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 _HEADERS = {"User-Agent": "HomeAssistant-uta_rail/1.0"}
 
@@ -37,8 +40,9 @@ class UtaRailCoordinator(DataUpdateCoordinator[list[dict]]):
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=_POLL_INTERVAL)
-        self.static = None
-        self._static_time = 0.0
+        self.schedules = Schedules(Path(hass.config.path(".storage", DOMAIN)))
+        self._download_time = 0.0
+        self._service_date = None
 
     async def _get(self, url: str) -> bytes:
         session = async_get_clientsession(self.hass)
@@ -46,18 +50,31 @@ class UtaRailCoordinator(DataUpdateCoordinator[list[dict]]):
             response.raise_for_status()
             return await response.read()
 
+    @property
+    def static(self) -> gtfs.Static | None:
+        """The schedule in effect."""
+        return self.schedules.static
+
     async def _refresh_schedule(self) -> None:
-        if self.static is not None and time.time() - self._static_time < _SCHEDULE_MAX_AGE:
+        now = time.time()
+        today = gtfs.service_date(now)
+        downloaded = None
+        if now - self._download_time >= _SCHEDULE_MAX_AGE:
+            try:
+                downloaded = await self._get(_SCHEDULE_URL)
+                self._download_time = now
+            except Exception as err:  # noqa: BLE001 - a saved schedule is better than no trains
+                _LOGGER.warning("Could not download the UTA schedule: %s", err)
+                self._download_time = now - _SCHEDULE_MAX_AGE + _SCHEDULE_RETRY
+        elif today == self._service_date:
             return
         try:
-            data = await self._get(_SCHEDULE_URL)
-            self.static = await self.hass.async_add_executor_job(gtfs.parse_static, data)
-            self._static_time = time.time()
-        except Exception as err:  # noqa: BLE001 - a stale schedule is better than no trains
-            if self.static is None:
-                raise UpdateFailed(f"Could not load the UTA schedule: {err}") from err
-            _LOGGER.warning("Keeping the existing UTA schedule: %s", err)
-            self._static_time = time.time() - _SCHEDULE_MAX_AGE + 3600
+            await self.hass.async_add_executor_job(self.schedules.update, downloaded, today)
+            self._service_date = today
+        except Exception as err:  # noqa: BLE001 - keep the schedule already in use
+            _LOGGER.warning("Could not update the UTA schedule: %s", err)
+        if self.static is None:
+            raise UpdateFailed("No UTA schedule is available")
 
     async def _async_update_data(self) -> list[dict]:
         await self._refresh_schedule()
@@ -114,3 +131,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload the integration."""
     return await hass.config_entries.async_unload_platforms(entry, _PLATFORMS)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete the saved schedules."""
+    schedules = Schedules(Path(hass.config.path(".storage", DOMAIN)))
+    await hass.async_add_executor_job(schedules.remove)

@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+import hashlib
 import io
 import struct
 from zoneinfo import ZoneInfo
@@ -18,6 +19,8 @@ import zipfile
 ROUTES = {"701": "Blue", "703": "Red", "704": "Green", "750": "FR"}
 TIMEZONE = "America/Denver"
 MAX_POSITION_AGE = 15 * 60
+# Trips that run past midnight belong to the previous day's service.
+SERVICE_DAY_START = timedelta(hours=3)
 LINE_TOLERANCE_DEGREES = 0.0002
 _COMPASS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
 _STOPPED_AT = 1
@@ -74,6 +77,39 @@ def _simplify(points: list, tolerance: float) -> list:
             keep.add(worst_index)
             stack += [(start, worst_index), (worst_index, end)]
     return [points[i] for i in sorted(keep)]
+
+
+def _date(value: str | None) -> date | None:
+    value = (value or "").strip()
+    return datetime.strptime(value, "%Y%m%d").date() if len(value) == 8 else None
+
+
+def feed_info(data: bytes) -> dict:
+    """Return a GTFS zip's start date, end date and version.
+
+    A feed without feed_info.txt counts as already in effect, and its contents
+    stand in for the version.
+    """
+    row: dict = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        if "feed_info.txt" in archive.namelist():
+            row = next(_rows(archive, "feed_info.txt"), {})
+    version = (row.get("feed_version") or "").strip() or hashlib.sha256(data).hexdigest()
+    return {
+        "start": _date(row.get("feed_start_date")),
+        "end": _date(row.get("feed_end_date")),
+        "version": version,
+    }
+
+
+def service_date(now: float) -> date:
+    """Return the GTFS service day in effect at a time."""
+    return (datetime.fromtimestamp(now, ZoneInfo(TIMEZONE)) - SERVICE_DAY_START).date()
+
+
+def in_effect(info: dict, today: date) -> bool:
+    """Whether a feed's schedule has started by the given service day."""
+    return info["start"] is None or info["start"] <= today
 
 
 def parse_static(data: bytes, route_labels: dict | None = None) -> Static:

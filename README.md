@@ -23,6 +23,8 @@ Train data is served from the API instead of sensor attributes so that it isn't 
 
 Vehicle positions and arrival estimates refresh every 30 seconds. The schedule refreshes daily, and is used to identify rail trips because UTA's feed has trip IDs but no route IDs.
 
+UTA publishes each new schedule a couple of weeks before it starts, while the realtime feeds keep using the current one's trip IDs. The integration saves both under `.storage/uta_rail/`, keeps using the current schedule, and switches to the new one at 3 AM on its start date. Restarts in between keep the saved copies.
+
 ## Limitations
 
 - UTA only publishes arrival estimates for some trips. Other trains have a position and schedule, but no delay.
